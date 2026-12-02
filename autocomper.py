@@ -78,6 +78,7 @@ from remote_media import (MediaSource, PCM_SCAN_SAMPLE_RATE, fetch_audio_cache, 
                            apply_video_quality_limit,
                            resolve_cached_audio,
                            source_from_hydrated_entry,
+                           switch_bilibili_streams_to_mainland,
                            selected_video_height,
                            preflight_cookie_source,
                            ProbeCooldown,
@@ -307,6 +308,18 @@ INTEGRITY_PARALLEL_TOOLTIP_TEXT = (
 INTEGRITY_PARALLEL_DEFAULT = 1
 INTEGRITY_PARALLEL_MIN = 1
 INTEGRITY_PARALLEL_MAX = 4
+VERIFY_CLIPS_TOOLTIP_TEXT = (
+    "Decode every finished clip once more and compare it with the source window it\n"
+    "was cut from, looking for two things: a clip delivered below the source's own\n"
+    "resolution, and a passage where the picture freezes while the audio keeps going\n"
+    "(that one is re-cut automatically).\n\n"
+    "This is the slowest step of a large compile: with 2,000+ clips it can take half an\n"
+    "hour or more, and it rarely finds anything because the fetch stage already checked\n"
+    "the downloaded bytes. Turn it off for very large batches, or when you would rather\n"
+    "inspect a problem clip in Review than wait.\n\n"
+    "It never affects short deliveries, the skipped-clips report (those are recorded\n"
+    "while the clips are fetched), or the audio placement check. Default: on."
+)
 REMOTE_CACHE_TOOLTIP_TEXT = (
     "Remote Stream, Audio Cache, reverify, and downloaded segment files are stored here.\n"
     "Full Download does not necessarily use this cache. The cache can be cleared, but\n"
@@ -1776,6 +1789,12 @@ def refresh_remote_source(source, browser_cookies=None, probe_candidates=True):
     """
     refreshed = resolve_source(source.source_url, browser_cookies=browser_cookies,
                                max_height=source.max_height)
+    # 重新解析同样会随机抽到海外池（B 站 playurl 对同一对象给两条 URL，随机决定
+    # 哪条是 baseUrl），所以刷新的结果也要过一次"换回国内边缘"。
+    try:
+        switch_bilibili_streams_to_mainland(refreshed, log_func=print)
+    except Exception:
+        pass
     if probe_candidates and refreshed.platform in {"bilibili", "bilibiliweb"}:
         try:
             select_audio_candidate(refreshed, probe_duration=1, log_func=None)
@@ -1958,6 +1977,20 @@ def materialize_remote_entries(entries, temp_dir, fetcher=fetch_segment,
     refresh_events: dict[str, threading.Event] = {}
     refresh_guard = threading.Lock()
     refresh_stats = {"ok": 0, "failed": 0, "streak": 0, "fresh": 0, "warned": False}
+    # 已经尝试过"把海外池换回国内边缘"的源（每个源只做一次；换不成也不重复探）。
+    overseas_guarded: set[str] = set()
+
+    def guard_overseas_pool(source):
+        gid = stable_source_id(source)
+        if gid in overseas_guarded:
+            return
+        overseas_guarded.add(gid)
+        try:
+            switch_bilibili_streams_to_mainland(source, log_func=print)
+        except Exception:
+            # 换源是优化，不是前置条件：任何异常都继续用原 URL（后面每个 clip
+            # 的 403 阶梯里还会再试一次换源）。
+            pass
     state = {"total": 0, "completed": 0}
     # (entry_index, interval_index) -> 检测区间（未加 padding），供短交付记录写
     # 可导入的 timestamps 片段行用。
@@ -1984,6 +2017,11 @@ def materialize_remote_entries(entries, temp_dir, fetcher=fetch_segment,
         一次瞬时限流不该静默丢掉整支 VOD，后面每个 clip 的失败重试里还有一次
         刷新机会。
         """
+        # 海外池（Akamai）在裁剪前就换掉：B 站 playurl 会随机把海外节点当
+        # baseUrl 发出来，而那个边缘对国内网络会间歇性 403（见 remote_media 里
+        # prefer_mainland_bilibili_url 的实测记录）。每源只做一次，探针只在 host
+        # 是海外池/正在冷却时才发，普通源不增加任何请求。
+        guard_overseas_pool(source)
         if refresh_func is None:
             return
         gid = stable_source_id(source)
@@ -6200,6 +6238,22 @@ class VideoProcessorApp:
             setattr(self, attribute.replace("_spinbox", "_tooltip"),
                     CustomHovertip(spinbox, hint))
 
+        # 片段校验开关（见 VERIFY_CLIPS_TOOLTIP_TEXT）：大批次（2000+ clip）里这一步
+        # 可能占半小时以上，而它主要抓"编译自己产生的冻结帧"——取回阶段已经对下载的
+        # 字节做过一遍灰块/冻结自检。默认开着，关掉只影响这一步，不影响短交付记录。
+        self.verify_clips = tk.BooleanVar(value=True)
+        try:
+            self.verify_clips.set(
+                self.preferences.getboolean("Settings", "verify_clips"))
+        except (configparser.Error, ValueError, tk.TclError):
+            self.verify_clips.set(True)
+        self.verify_clips_checkbox = ttk.Checkbutton(
+            self.checkbox_frame, text="Verify clips (quality + freeze)",
+            variable=self.verify_clips)
+        self.verify_clips_checkbox.pack(anchor=tk.W, pady=(4, 0))
+        self.verify_clips_tooltip = CustomHovertip(
+            self.verify_clips_checkbox, VERIFY_CLIPS_TOOLTIP_TEXT)
+
         # Normalize audio checkbox
         self.normalize_audio_checkbox = ttk.Checkbutton(
             self.checkbox_frame, text="Normalize Audio", variable=self.normalize_audio)
@@ -6523,6 +6577,7 @@ class VideoProcessorApp:
             self.upscale_sharpen_spinbox,
             self.clip_parallel_spinbox,
             self.integrity_parallel_spinbox,
+            self.verify_clips_checkbox,
             self.merge_parallel_spinbox,
             self.merge_scratch_entry,
             self.merge_scratch_choose_button,
@@ -8690,6 +8745,8 @@ class VideoProcessorApp:
         self.preferences.set(
             "Settings", "output_frame_rate",
             self.output_frame_rate.get() or OUTPUT_FPS_AUTO)
+        self.preferences.set(
+            "Settings", "verify_clips", str(self.verify_clips.get()))
 
         with open(self.preferences_file, 'w', encoding="utf-8") as configfile:
             self.preferences.write(configfile)
@@ -9861,6 +9918,7 @@ class VideoProcessorApp:
                     max_parallel=self.merge_parallel.get(),
                     clip_parallel=self.clip_parallel.get(),
                     integrity_parallel=self.integrity_parallel.get(),
+                    verify_clips=self.verify_clips.get(),
                     scratch_dir=self.merge_scratch_dir.get(),
                     output_fps=output_fps_choice(self.output_frame_rate.get()))
                     except Exception as exc:
@@ -10365,6 +10423,7 @@ class VideoProcessorApp:
                     max_parallel=self.merge_parallel.get(),
                     clip_parallel=self.clip_parallel.get(),
                     integrity_parallel=self.integrity_parallel.get(),
+                    verify_clips=self.verify_clips.get(),
                     scratch_dir=self.merge_scratch_dir.get(),
                     output_fps=output_fps_choice(self.output_frame_rate.get()))
                 except Exception as exc:

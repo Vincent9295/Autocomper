@@ -2051,7 +2051,7 @@ def compile_vid(dict_list, output, merge_clips=True, combine_vids=True,
                 res=None, logger=None, normalize=False, is_video=True, padding=None,
                 excluded=None, progress_callback=None, batch_size=6, upscale_sharpen=None,
                 output_fps=None, max_parallel=1, clip_parallel=1, integrity_parallel=1,
-                scratch_dir=""):
+                scratch_dir="", verify_clips=True):
     """Compile every clip into the output film.
 
     Three independent parallelism knobs, each clamped by task count and free memory at use
@@ -2061,6 +2061,11 @@ def compile_vid(dict_list, output, merge_clips=True, combine_vids=True,
     ``max_parallel``        batches worked on at once inside one merge layer
     ``clip_parallel``       clip writes cut at once within one source
     ``integrity_parallel``  clips checked at once by the integrity pass
+
+    ``verify_clips=False`` skips that integrity/quality pass entirely. It decodes every
+    finished clip plus its source window, so it is the slowest part of a large compile
+    (2,000+ clips: tens of minutes) and it mostly confirms what the fetch stage already
+    checked. The user-facing trade-off lives on the checkbox that sets it.
     """
     output_format = ".mp4" if is_video else ".mp3"
     sharpen = (_UPSCALE_SHARPEN_DEFAULT if upscale_sharpen is None
@@ -2309,7 +2314,12 @@ def compile_vid(dict_list, output, merge_clips=True, combine_vids=True,
             # 见 clip_integrity_problem 上方的实测记录。
             unresolved_clips = []
             downscaled_clips = []
-            if is_video and tasks:
+            if is_video and tasks and not verify_clips:
+                skipped_clips = sum(len(task[3]) for task in tasks)
+                print(f"{Fore.CYAN}Clip verification is off (setting); skipping the "
+                      f"quality/integrity check for {skipped_clips} clip(s)."
+                      f"{Style.RESET_ALL}")
+            if is_video and tasks and verify_clips:
                 # 切片阶段只逐条打印 "Done writing all clips ..."，之后进入校验会有
                 # 一段没有任何输出的时间（长批次里看着像卡住）。这里明说在干什么，
                 # 并按用户要求补一句"片段多就要等"。

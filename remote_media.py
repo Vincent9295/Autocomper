@@ -3824,6 +3824,8 @@ def fetch_segment(
         )
     last_error: Exception | None = None
     refreshed = False
+    # 403 后是否已经试过"换到另一个 CDN host"（只试一次，避免在 host 之间打转）。
+    host_switched = False
     attempt = 0
     allowed_attempts = int(retries) + 1
     # 这一轮交付的片段是否"短但可用"（用于跳过缓存写入，见下）。
@@ -3931,8 +3933,9 @@ def fetch_segment(
                 detail = _sanitize_ffmpeg_detail(raw_detail)
                 if has_403:
                     detail = (
-                        f"{detail} (The remote source URL likely expired or is "
-                        f"rate-limited; AutoComper will try refreshing the source.)"
+                        f"{detail} (The CDN edge refused this request (403); "
+                        f"AutoComper will try the same signed object on another "
+                        f"CDN host, then refresh the source.)"
                     )
                 raise SegmentFetchError(f"FFmpeg segment fetch failed (rc={return_code}): {detail}")
             if not temporary_path.is_file() or temporary_path.stat().st_size == 0:
@@ -4185,6 +4188,24 @@ def fetch_segment(
                     logger("Remote segment produced no video stream and no "
                            "same-or-higher-quality candidate is left; retrying "
                            "this clip instead of dropping to a lower quality")
+            # 403 = 这个 CDN 边缘拒绝了本次请求，不代表这份签名失效：B 站海外池
+            # （Akamai）对国内网络会拒绝，而同一签名 path 在国内镜像上字节相同。
+            # 所以先换 host 重试，再花一次 playurl 去 refresh——refresh 有可能又抽
+            # 回同一个池，换 host 至少能让"整源只有海外池 URL"的情况立刻恢复。
+            # force_mirror=True：这个 URL 刚刚真的被拒了，所以不再用探针判断它
+            # "看起来能用"（同日实测同一 URL 能被字节探针 206、几十秒后仍被
+            # ffmpeg 403，海外池是间歇性的，不是要么全好要么全坏）。
+            if (not host_switched and isinstance(exc, SegmentFetchError)
+                    and "403" in str(exc)):
+                switched = switch_bilibili_streams_to_mainland(
+                    source, log_func=logger, force_mirror=True)
+                if switched:
+                    host_switched = True
+                    allowed_attempts += 1
+                    if logger is not None:
+                        logger("Remote segment refused by its CDN edge (403); "
+                               "retrying the same signed object on another host")
+                    continue
             if refresh_func is not None and not refreshed:
                 refreshed = True
                 try:
@@ -5010,6 +5031,189 @@ def select_fastest_bilibili_url(url, headers=None, size=None, log_func=None,
     return best_url
 
 
+# ── 海外池（Akamai）拒绝时换到国内边缘 ────────────────────────────────────────
+# 2026-12-03 实测（BV1bbwweUEM5）：B 站 playurl 对**同一个对象**同时返回两条 URL
+# ——国内 bilivideo 一条、海外 Akamai（`upos-hz-mirrorakam.akamaized.net`，多带一个
+# `hdnts` token）一条——并且每次响应随机决定哪条是 baseUrl。yt-dlp 只用 baseUrl，
+# 所以约 1/3 的解析拿到海外池链接。那个边缘对国内网络**间歇性**回
+# `403 Access Denied`（`Server: AkamaiGHost`）：同一个 URL 可以上一分钟字节探针
+# 206、下一分钟被 ffmpeg 403（当天两种都实测到）。Referer/UA/Cookie/hdnts 有效期
+# 都单独试过：去掉 Referer/UA、加浏览器 Cookie、token 还有 2h，都救不回来，所以
+# 这不是缺头、不是过期、也不是限流。
+#
+# 原因在 Akamai 那一侧：官方状态 API（akamaistatus.com，2026-12-02T20:14Z 抓取）
+# 把 Content Delivery / Edge Delivery 标成 `degraded_performance`，事件
+# 「Intermittent edge delivery issues with HTTP/3」（2026-11-27 起，尚未恢复）。
+# 该事件自己的措辞是"HTTP/3 不完整交付"，而我们是 HTTP/1.1 的 403；但同类事件的
+# 既有先例（2026-09-10「Elevated End User 403 Errors in US East」）说明边缘劣化
+# 正是以 403 的形式出现，且"同一 URL 时好时坏"只有劣化能解释（策略变更不会来回）。
+#
+# 换源仍然只在 B 站 CDN 主机上、只在 403 类拒绝/长期冷却时发生；镜像必须先探活
+# （206 + 请求区间），并且——只在"刚失败"的强制换源里——要求它至少有
+# `_BILIBILI_MIRROR_MIN_SPEED` 的吞吐：海外用户（Akamai 本来是最快节点）不该因为
+# 一次瞬时 403 被换到一条几乎不动的国内镜像，那种情况交给 refresh 重解析更好。
+_BILIBILI_MIRROR_ATTEMPTS = 3
+_BILIBILI_MIRROR_MIN_SPEED = 0.5      # MB/s, forced switch only
+_BILIBILI_MIRROR_GOOD_SPEED = 5.0     # MB/s, stop probing further mirrors
+
+
+def is_overseas_bilibili_host(host: str) -> bool:
+    """True for Bilibili's overseas/Akamai pool, which refuses mainland clients."""
+    return _is_native_akamai_host(host)
+
+
+def _mainland_bilibili_mirrors(url: str) -> list[str]:
+    """Same signed object on other Bilibili CDN hosts (overseas pool excluded)."""
+    parsed = urlsplit(str(url or ""))
+    if not is_bilibili_cdn_host(parsed.netloc):
+        return []
+    mirrors = []
+    for candidate in _bilibili_cdn_variants(url):
+        host = urlsplit(candidate).netloc
+        if host.lower() == parsed.netloc.lower():
+            continue
+        if is_overseas_bilibili_host(host) or _is_slow_bilibili_cdn_host(host):
+            continue
+        mirrors.append(candidate)
+    return mirrors
+
+
+def _probe_bilibili_object(probe, url: str, headers) -> AudioProbe | None:
+    """Run one bounded byte probe, treating any error as "not usable"."""
+    try:
+        return probe(str(url), dict(headers or {}))
+    except Exception:                                          # noqa: BLE001
+        return None
+
+
+def prefer_mainland_bilibili_url(url, headers=None, log_func=None,
+                                 probe_func=None, cancel_check=None,
+                                 force_mirror=False) -> str:
+    """Return ``url`` on a mainland edge when its host is the overseas pool.
+
+    The dispatched host is **kept** unless it is the Akamai pool or it is already
+    cooling down after repeated failures, so an ordinary bilivideo source costs
+    nothing. A replacement is only returned when a bounded probe gets a 206 for
+    the requested range with the full minimum bytes: the signed path+query
+    identifies the object, so a mirror answering it is serving that exact object
+    (and every answering bilivideo host returned identical bytes when measured).
+    The fastest probed mirror wins; a forced switch additionally requires at least
+    ``_BILIBILI_MIRROR_MIN_SPEED`` MB/s, because an overseas client (for whom the
+    Akamai edge is the *best* node) must not be pushed onto a crawling mainland
+    mirror by one transient 403 - a refresh is the better bet there.
+
+    ``force_mirror`` is for the caller that has *just seen this URL fail* (the 403
+    branch in :func:`fetch_segment`). The Akamai pool is intermittent rather than
+    uniformly dead - the same URL can answer a byte-range probe and still refuse
+    ffmpeg a minute later (measured 2026-12-03) - so a probe is not evidence that
+    the refusal is over. With ``force_mirror`` the original is not measured and a
+    verified mirror is used even if the original would have probed clean.
+
+    No digest reference is available here because the pool being replaced is the
+    one that refuses to serve the bytes in the first place.
+
+    ``probe_func`` is the test seam: ``probe(url, headers) -> AudioProbe | None``.
+    """
+    original = str(url or "")
+    if not original or not _segment_is_http(original):
+        return original
+    parsed = urlsplit(original)
+    if not is_bilibili_cdn_host(parsed.netloc) or _is_playlist_delivery(original):
+        return original
+    host = parsed.netloc.lower()
+    if (not force_mirror and not is_overseas_bilibili_host(host)
+            and not _HOST_HEALTH.is_cooling(host)):
+        return original
+    mirrors = [candidate for candidate in _mainland_bilibili_mirrors(original)
+               if not _HOST_HEALTH.is_cooling(urlsplit(candidate).netloc)]
+    if not mirrors:
+        return original
+    probe = probe_func or _probe_url_bandwidth
+    if not force_mirror:
+        original_sample = _probe_bilibili_object(probe, original, headers)
+        if isinstance(original_sample, AudioProbe):
+            _HOST_HEALTH.report_success(host)
+            return original
+    _HOST_HEALTH.report_failure(host)
+    best: tuple[AudioProbe, str] | None = None
+    for candidate in mirrors[:_BILIBILI_MIRROR_ATTEMPTS]:
+        if callable(cancel_check) and cancel_check():
+            return original
+        candidate_host = urlsplit(candidate).netloc
+        sample = _probe_bilibili_object(probe, candidate, headers)
+        if not isinstance(sample, AudioProbe):
+            _HOST_HEALTH.report_failure(candidate_host)
+            continue
+        _HOST_HEALTH.report_success(candidate_host)
+        if best is None or sample.speed > best[0].speed:
+            best = (sample, candidate)
+        if sample.speed >= _BILIBILI_MIRROR_GOOD_SPEED:
+            break
+    if best is None:
+        if log_func is not None:
+            log_func(f"Bilibili CDN: {host} is the overseas pool and no mainland "
+                     f"mirror could be verified; keeping the dispatched URL")
+        return original
+    sample, candidate = best
+    candidate_host = urlsplit(candidate).netloc
+    if force_mirror and sample.speed < _BILIBILI_MIRROR_MIN_SPEED:
+        # 海外用户（或任何一条本来能用的 Akamai 链路）不该被一次瞬时 403 换到
+        # 几乎不动的镜像：保留原 URL，让 refresh 去重新解析（新的 token/边缘）。
+        if log_func is not None:
+            log_func(f"Bilibili CDN: {host} refused this request but every mainland "
+                     f"mirror is crawling (best {sample.speed:.2f} MB/s); keeping it "
+                     f"and refreshing the source instead")
+        return original
+    if log_func is not None:
+        reason = ("is the overseas pool and refused this network"
+                  if is_overseas_bilibili_host(host)
+                  else "refused this network")
+        log_func(f"Bilibili CDN: {host} {reason}; using {candidate_host} "
+                 f"({sample.speed:.2f} MB/s) for the same signed object")
+    return candidate
+
+
+_CANDIDATE_ATTR = {"video_url": "video_candidates", "audio_url": "audio_candidates"}
+_STREAM_HEADERS_ATTR = {"video_url": "video_headers", "audio_url": "audio_headers"}
+
+
+def switch_bilibili_streams_to_mainland(source, log_func=None, probe_func=None,
+                                        force_mirror=False) -> list[str]:
+    """Move one Bilibili source's stream URLs off the overseas pool.
+
+    Returns the attributes that were changed (``"video_url"`` / ``"audio_url"``).
+    Those two URL/header pairs are what ``build_segment_command`` reads, and the
+    matching candidate entry is updated too so ``_rotate_video_candidate`` and
+    ``select_audio_candidate`` keep resolving the same rendition.
+    """
+    if str(getattr(source, "platform", "") or "").strip().lower() not in {
+            "bilibili", "bilibiliweb"}:
+        return []
+    switched: list[str] = []
+    for attribute in ("video_url", "audio_url"):
+        current = str(getattr(source, attribute, "") or "")
+        if not current or not is_bilibili_cdn_host(_host_of_url(current)):
+            continue
+        headers = (getattr(source, _STREAM_HEADERS_ATTR[attribute], None)
+                   or getattr(source, "http_headers", None) or {})
+        replacement = prefer_mainland_bilibili_url(
+            current, headers, log_func=log_func, probe_func=probe_func,
+            # 只对"刚失败且确实在海外池"的那条 URL 跳过探针：同源的另一条流可能
+            # 在国内边缘上好好的（实测 403 的是视频 in#0，音频 cosov 一直正常），
+            # 强行换它只会白探一次。
+            force_mirror=bool(force_mirror
+                              and is_overseas_bilibili_host(_host_of_url(current))))
+        if not replacement or replacement == current:
+            continue
+        setattr(source, attribute, replacement)
+        for candidate in getattr(source, _CANDIDATE_ATTR[attribute], None) or []:
+            if isinstance(candidate, dict) and str(candidate.get("url")) == current:
+                candidate["url"] = replacement
+                candidate["cdn_host"] = _host_of_url(replacement)
+        switched.append(attribute)
+    return switched
+
+
 def _is_playlist_delivery(url: str) -> bool:
     """Is this stream URL an HLS manifest rather than a range-capable media URL?
 
@@ -5102,7 +5306,11 @@ def _stream_candidates(info: Mapping[str, Any], audio: bool) -> list[dict[str, A
             "acodec": fmt.get("acodec"),
             "abr": fmt.get("abr"),
             "tbr": fmt.get("tbr"),
+            # width 必须一起带上：_candidate_display_height 用短边标档（竖屏 720x1280
+            # 是 720P），缺了 width 就退回 height=1280，与落盘测出来的 720 对不上，
+            # 于是每个竖屏 clip 都被判成"被降档"多抓一遍（2026-09-23 起一直如此）。
             "height": fmt.get("height"),
+            "width": fmt.get("width"),
             "http_headers": {str(key): str(value) for key, value in headers.items()},
             "format_id": format_id,
             "filesize": fmt.get("filesize"),
@@ -5568,11 +5776,9 @@ def apply_video_quality_limit(source: MediaSource, max_height: int | None) -> Me
         return source
 
     def height_of(candidate):
-        try:
-            value = int(candidate.get("height"))
-            return value if value > 0 else 0
-        except (TypeError, ValueError):
-            return 0
+        # 用"显示高度"（短边）而不是原始 height：竖屏 720x1280 在平台上就是 720P，
+        # 拿 height=1280 去比 720 上限会把它当成超限，然后退回最低档。
+        return _candidate_display_height(candidate)
 
     at_or_below = [
         candidate for candidate in candidates
