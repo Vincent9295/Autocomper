@@ -28,6 +28,7 @@ patch.py
 
 # Large binaries (users download separately)
 ffmpeg/
+deno/
 models/*.onnx
 !models/README.md
 
@@ -48,4 +49,3 @@ OPEN_ISSUES*.md
 
 # Local test suite (run locally; not part of the release)
 tests/
-

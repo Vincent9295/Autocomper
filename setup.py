@@ -10,7 +10,7 @@ from packaging_helpers import numpy_dll_include_files
 
 base = 'Win32GUI' if sys.platform == 'win32' else None
 
-includefiles = [('ffmpeg/windows/', 'ffmpeg/windows'), 'img/', 'models/',
+includefiles = [('ffmpeg/windows/', 'ffmpeg/windows'), ('deno/', 'deno'), 'img/', 'models/',
     ('C:/Windows/System32/vcomp140.dll', 'lib/vcomp140.dll'),
     ('C:/Windows/System32/msvcp140.dll', 'lib/msvcp140.dll'),
     ('C:/Windows/System32/vcruntime140.dll', 'lib/vcruntime140.dll'),

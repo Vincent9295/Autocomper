@@ -17,7 +17,7 @@ from typing import Any, Callable, Mapping
 from urllib.parse import parse_qs, quote, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
-from utils import (FFMPEG_PATH, cancel_pending, run_tracked, run_tracked_progress,
+from utils import (FFMPEG_PATH, cancel_pending, js_runtime_options, run_tracked, run_tracked_progress,
                    is_twitch_platform, is_youtube_platform, register_proc,
                    unregister_proc)
 from remote_prefetch import (
@@ -4365,6 +4365,7 @@ def _ydl_options(
         "skip_download": True,
         "socket_timeout": 30,
     }
+    options.update(js_runtime_options())
     if extract_flat:
         options["extract_flat"] = True
     normalized = _normalize_browser_cookies(browser_cookies)

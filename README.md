@@ -69,6 +69,7 @@ The following are improvements in this Enhanced version compared with the origin
 - **NVIDIA GPU** with updated drivers (for `h264_nvenc` + `onnxruntime-gpu`)
 - **Python 3.10+** (for building from source)
 - FFmpeg binary placed at `ffmpeg/windows/ffmpeg.exe`
+- Deno runtime placed at `deno/deno.exe` for YouTube format extraction (release packages bundle it)
 
 ---
 
@@ -79,7 +80,7 @@ The following are improvements in this Enhanced version compared with the origin
 1. Download the latest release from [Releases](../../releases)
 2. Extract the zip — `autocomper.exe` is ready to run
 3. Place your model (`.onnx`) in the `models/` folder next to the exe
-4. FFmpeg is bundled — no extra setup needed
+4. FFmpeg and Deno are bundled — no extra setup needed
 
 ### Build from Source
 
@@ -91,9 +92,9 @@ pip install -r requirements.txt
 python setup.py build
 ```
 
-The executable is at `build/exe.win-*/autocomper.exe`. Copy `ffmpeg/`, `img/`, and `models/` into the build directory.
+The executable is at `build/exe.win-*/autocomper.exe`. Copy `ffmpeg/`, `deno/`, `img/`, and `models/` into the build directory.
 
-For a release-style build (frozen exe with `ffmpeg/`, `img/` and `models/` bundled, then a validated target folder) use the packaging entry point instead:
+For a release-style build (frozen exe with `ffmpeg/`, `deno/`, `img/` and `models/` bundled, then a validated target folder) use the packaging entry point instead:
 
 ```powershell
 python package_windows.py --target .\dist

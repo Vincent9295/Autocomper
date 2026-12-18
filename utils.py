@@ -753,6 +753,31 @@ else:  # Linux
 FFMPEG_PATH = get_bundle_filepath(ffmpeg_path)
 
 
+def _bundled_deno_path() -> str:
+    """Path to the Deno runtime shipped with the package, if present.
+
+    YouTube's authenticated formats now need yt-dlp-ejs to run its JavaScript
+    challenges.  yt-dlp's default runtime is Deno, but a frozen package has no
+    Deno in PATH.  The build vendors deno/deno.exe next to the executable (or
+    in the source checkout); the same bundle helper already resolves ffmpeg.
+    """
+    name = "deno.exe" if current_platform == "Windows" else "deno"
+    return get_bundle_filepath(os.path.join("deno", name))
+
+
+def js_runtime_options() -> dict:
+    """yt-dlp options selecting the bundled Deno runtime.
+
+    If the runtime is missing (for example a source checkout without the
+    binary), return no override so yt-dlp keeps its normal Deno-from-PATH
+    lookup instead of being pointed at a nonexistent path.
+    """
+    deno = _bundled_deno_path()
+    if os.path.isfile(deno):
+        return {"js_runtimes": {"deno": {"path": deno}}}
+    return {}
+
+
 def _is_youtube_download_url(url: str) -> bool:
     from urllib.parse import urlsplit
     hostname = (urlsplit(str(url)).hostname or "").lower()
@@ -778,6 +803,7 @@ def _download_ydl_options(browser_cookies: str | None = None, url: str | None = 
     URL 需要 PO token，解析成功但下载 403（Audio Cache 卡 0 MB/s 的教训）。
     tv_downgraded 的 page-reload 错误由 resolve 层的匿名回退处理。
     """
+    options = js_runtime_options()
     value = str(browser_cookies or "").strip()
     if value.casefold() == "none":
         value = ""
@@ -786,12 +812,15 @@ def _download_ydl_options(browser_cookies: str | None = None, url: str | None = 
     if value.startswith("cookiesfile:"):
         cookies_path = value[len("cookiesfile:"):].strip()
         if cookies_path:
-            return {"cookies": cookies_path}
+            options["cookies"] = cookies_path
+            return options
         value = ""
     lowered = value.casefold()
     if lowered not in {"", "firefox", "chrome", "edge"}:
         raise ValueError("browser_cookies must be None, firefox, chrome, edge, auto, or a cookies file")
-    return {"cookiesfrombrowser": (lowered,)} if lowered else {}
+    if lowered:
+        options["cookiesfrombrowser"] = (lowered,)
+    return options
 
 
 def _download_cookie_candidates(browser_cookies: str | None) -> list[str | None]:
@@ -1577,6 +1606,7 @@ def get_single_video_details(url, max_quality: str):
         'quiet': True,
         'skip_download': True,
         'format': format_str,
+        **js_runtime_options(),
     }
     with YoutubeDL(ydl_opts) as ydl:
         info_dict = ydl.extract_info(url, download=False)
@@ -1612,6 +1642,7 @@ def get_urls(base_url: str):
         'quiet': True,
         'skip_download': True,
         'extract_flat': 'in_playlist',  # Extract only metadata, not the video itself
+        **js_runtime_options(),
     }
     attempts = 0
     while True:
