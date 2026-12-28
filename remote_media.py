@@ -380,18 +380,19 @@ _BILIBILI_HOST_MARKERS = ("bilibili.com", "b23.tv")
 # **Akamai 不在这里**：把别的 host 的签名链接改写过去会 403/超时（实测；原生
 # 签发的 Akamai 链接仍可用，见 _bilibili_cdn_variants 的原生放行）。
 _BILIBILI_CDN_HOSTS = (
-    # Order matters: select_audio_candidate probes alternatives in this order and
-    # stops at the first clearly-fast one. aliov/08c/hw were the consistently
-    # faster mirrors across three real VODs (2026-10-17); the rest are fallbacks.
-    "upos-sz-mirroraliov.bilivideo.com",
+    # Native Bilibili URLs are preferred by the resolver.  This list is the
+    # fallback layer when those are exhausted; it follows the newer mirror
+    # ordering and includes cosov, which playurl also uses for native backups.
     "upos-sz-mirror08c.bilivideo.com",
     "upos-sz-mirrorhw.bilivideo.com",
     "upos-sz-mirrorhwb.bilivideo.com",
-    "upos-sz-mirrorali.bilivideo.com",
     "upos-sz-mirrorcos.bilivideo.com",
     "upos-sz-mirrorcosb.bilivideo.com",
     "upos-sz-mirrorcoso1.bilivideo.com",
+    "upos-sz-mirrorali.bilivideo.com",
     "upos-sz-mirroralib.bilivideo.com",
+    "upos-sz-mirroraliov.bilivideo.com",
+    "upos-sz-mirrorcosov.bilivideo.com",
 )
 _BILIBILI_AKAMAI_SUFFIX = ".akamaized.net"
 _REMOTE_SEEK_PAD = 10.0
@@ -3824,8 +3825,8 @@ def fetch_segment(
         )
     last_error: Exception | None = None
     refreshed = False
-    # 403 后是否已经试过"换到另一个 CDN host"（只试一次，避免在 host 之间打转）。
-    host_switched = False
+    # 403 后已经试过几次"换到另一个 CDN host"（有上限，避免在 host 之间打转）。
+    host_switches = 0
     attempt = 0
     allowed_attempts = int(retries) + 1
     # 这一轮交付的片段是否"短但可用"（用于跳过缓存写入，见下）。
@@ -4195,16 +4196,18 @@ def fetch_segment(
             # force_mirror=True：这个 URL 刚刚真的被拒了，所以不再用探针判断它
             # "看起来能用"（同日实测同一 URL 能被字节探针 206、几十秒后仍被
             # ffmpeg 403，海外池是间歇性的，不是要么全好要么全坏）。
-            if (not host_switched and isinstance(exc, SegmentFetchError)
+            if (host_switches < _BILIBILI_HOST_SWITCH_LIMIT
+                    and isinstance(exc, SegmentFetchError)
                     and "403" in str(exc)):
                 switched = switch_bilibili_streams_to_mainland(
-                    source, log_func=logger, force_mirror=True)
+                    source, log_func=logger, force_mirror=True,
+                    failed_attributes=_bilibili_failed_url_attributes(exc, audio_only))
                 if switched:
-                    host_switched = True
+                    host_switches += 1
                     allowed_attempts += 1
                     if logger is not None:
                         logger("Remote segment refused by its CDN edge (403); "
-                               "retrying the same signed object on another host")
+                               "retrying the same media object on another host")
                     continue
             if refresh_func is not None and not refreshed:
                 refreshed = True
@@ -4383,6 +4386,106 @@ def _ydl_options(
     return options
 
 
+_BILIBILI_BACKUP_PATCH_LOCK = threading.Lock()
+_BILIBILI_BACKUP_PATCHED = False
+
+
+def _bilibili_stream_backup_map(play_info: Any) -> dict[str, list[str]]:
+    """Map each Bilibili base URL to the backup URLs carried with it.
+
+    playurl returns baseUrl plus backupUrl for the same object.  The two
+    entries can use different signed queries and hosts; a backup is therefore
+    not interchangeable with a host-only rewrite.  yt-dlp keeps only baseUrl,
+    so the backup list is attached to the matching temporary format below for
+    our own failover code to use.
+    """
+    if not isinstance(play_info, Mapping):
+        return {}
+    streams: list[Any] = []
+    dash = play_info.get("dash")
+    if isinstance(dash, Mapping):
+        for key in ("video", "audio"):
+            values = dash.get(key)
+            if isinstance(values, (list, tuple)):
+                streams.extend(values)
+        for key in ("dolby", "flac"):
+            group = dash.get(key)
+            if isinstance(group, Mapping) and isinstance(group.get("audio"), (list, tuple)):
+                streams.extend(group["audio"])
+    durl = play_info.get("durl")
+    if isinstance(durl, (list, tuple)):
+        streams.extend(durl)
+    mapping: dict[str, list[str]] = {}
+    for stream in streams:
+        if not isinstance(stream, Mapping):
+            continue
+        base = stream.get("baseUrl") or stream.get("base_url") or stream.get("url")
+        if not isinstance(base, str) or not base:
+            continue
+        raw = stream.get("backupUrl") or stream.get("backup_url") or []
+        if isinstance(raw, str):
+            raw = [raw]
+        if not isinstance(raw, (list, tuple)):
+            continue
+        backups: list[str] = []
+        for item in raw:
+            if isinstance(item, Mapping):
+                item = item.get("url") or item.get("backup_url")
+            if not isinstance(item, str) or not item or item == base or item in backups:
+                continue
+            backups.append(item)
+        if backups:
+            mapping[base] = backups
+    return mapping
+
+
+def _attach_bilibili_backup_urls(formats: list[Any], play_info: Any) -> None:
+    mapping = _bilibili_stream_backup_map(play_info)
+    if not mapping:
+        return
+    for fmt in formats:
+        if not isinstance(fmt, dict):
+            continue
+        backups = mapping.get(fmt.get("url"))
+        if backups:
+            fmt["_autocomper_bilibili_backup_urls"] = list(backups)
+
+
+def _ensure_bilibili_backup_capture() -> None:
+    """Attach playurl backups to Bilibili's temporary yt-dlp format dicts.
+
+    The extractor discards backupUrl when it builds its public formats list.
+    This wrapper only adds private metadata to those dicts; the extractor's
+    format selection and all other extractors keep their normal behaviour.
+    """
+    global _BILIBILI_BACKUP_PATCHED
+    with _BILIBILI_BACKUP_PATCH_LOCK:
+        if _BILIBILI_BACKUP_PATCHED:
+            return
+        try:
+            from yt_dlp.extractor.bilibili import BilibiliBaseIE
+        except Exception:
+            return
+        original = getattr(BilibiliBaseIE, "extract_formats", None)
+        if original is None or getattr(original, "_autocomper_backup_aware", False):
+            _BILIBILI_BACKUP_PATCHED = True
+            return
+
+        def extract_formats_with_backups(self, play_info):
+            formats = original(self, play_info)
+            try:
+                _attach_bilibili_backup_urls(formats, play_info)
+            except Exception:
+                # Backup metadata is an optional failover aid; never let it
+                # break ordinary extraction.
+                pass
+            return formats
+
+        extract_formats_with_backups._autocomper_backup_aware = True
+        BilibiliBaseIE.extract_formats = extract_formats_with_backups
+        _BILIBILI_BACKUP_PATCHED = True
+
+
 def _make_ydl(
     ydl_factory: Callable[..., Any] | None,
     browser_cookies: str | None = None,
@@ -4395,6 +4498,8 @@ def _make_ydl(
         from yt_dlp import YoutubeDL
     except ImportError as exc:
         raise SourceResolveError("yt-dlp is required to resolve remote media") from exc
+    if url and _is_bilibili_url(url):
+        _ensure_bilibili_backup_capture()
     return YoutubeDL(_ydl_options(browser_cookies, extract_flat=extract_flat))
 
 
@@ -5053,9 +5158,11 @@ def select_fastest_bilibili_url(url, headers=None, size=None, log_func=None,
 # （206 + 请求区间），并且——只在"刚失败"的强制换源里——要求它至少有
 # `_BILIBILI_MIRROR_MIN_SPEED` 的吞吐：海外用户（Akamai 本来是最快节点）不该因为
 # 一次瞬时 403 被换到一条几乎不动的国内镜像，那种情况交给 refresh 重解析更好。
-_BILIBILI_MIRROR_ATTEMPTS = 3
+_BILIBILI_MIRROR_ATTEMPTS = 5
 _BILIBILI_MIRROR_MIN_SPEED = 0.5      # MB/s, forced switch only
 _BILIBILI_MIRROR_GOOD_SPEED = 5.0     # MB/s, stop probing further mirrors
+# A source can need one switch for its video track and one for its audio track.
+_BILIBILI_HOST_SWITCH_LIMIT = 2
 
 
 def is_overseas_bilibili_host(host: str) -> bool:
@@ -5178,9 +5285,69 @@ _CANDIDATE_ATTR = {"video_url": "video_candidates", "audio_url": "audio_candidat
 _STREAM_HEADERS_ATTR = {"video_url": "video_headers", "audio_url": "audio_headers"}
 
 
+def _bilibili_failed_url_attributes(exc: Exception, audio_only: bool = False) -> set[str] | None:
+    """Which stream the failed FFmpeg attempt reported as its bad input."""
+    if audio_only:
+        return {"audio_url"}
+    detail = str(exc or "")
+    indexes = set(re.findall(r"in#(\d+)", detail))
+    if not indexes:
+        return None
+    attributes = set()
+    if "0" in indexes:
+        attributes.add("video_url")
+    if "1" in indexes:
+        attributes.add("audio_url")
+    return attributes or None
+
+
+def _switch_bilibili_native_backup(source, attribute: str):
+    """Move one stream to another native URL Bilibili issued for the same object.
+
+    A backup belongs to the same rendition and carries its own signed query.
+    Akamai is not chosen here because the clip path's open-ended Range requests
+    are refused by that edge; Bilibili's other native edges accept them.
+    """
+    current = str(getattr(source, attribute, "") or "")
+    candidates = getattr(source, _CANDIDATE_ATTR[attribute], None) or []
+    candidate = next(
+        (item for item in candidates
+         if isinstance(item, dict) and str(item.get("url")) == current),
+        None,
+    )
+    if candidate is None:
+        return None
+    backups = candidate.get("backup_urls") or ()
+    if not isinstance(backups, (list, tuple)) or not backups:
+        return None
+    tried = getattr(source, "_bilibili_native_backup_tried", None)
+    if tried is None:
+        tried = set()
+        setattr(source, "_bilibili_native_backup_tried", tried)
+    current_host = _host_of_url(current)
+    for url in backups:
+        if not isinstance(url, str) or not url or url in tried:
+            continue
+        host = _host_of_url(url)
+        if (not host or host == current_host
+                or is_overseas_bilibili_host(host)
+                or _HOST_HEALTH.is_cooling(host)):
+            continue
+        tried.add(url)
+        return candidate, url
+    return None
+
+
 def switch_bilibili_streams_to_mainland(source, log_func=None, probe_func=None,
-                                        force_mirror=False) -> list[str]:
-    """Move one Bilibili source's stream URLs off the overseas pool.
+                                        force_mirror=False,
+                                        failed_attributes=None) -> list[str]:
+    """Move one Bilibili source's stream URLs to a different CDN source.
+
+    A native backup issued by Bilibili for the same stream is tried before a
+    host-rewritten mirror.  Backups carry their own signed query, whereas a
+    host rewrite can be rejected only for that rewritten link.  On a real 403
+    the mirror ladder also applies to mainland/non-Akamai hosts, because an
+    overseas client can be refused there too.
 
     Returns the attributes that were changed (``"video_url"`` / ``"audio_url"``).
     Those two URL/header pairs are what ``build_segment_command`` reads, and the
@@ -5192,18 +5359,35 @@ def switch_bilibili_streams_to_mainland(source, log_func=None, probe_func=None,
         return []
     switched: list[str] = []
     for attribute in ("video_url", "audio_url"):
+        if failed_attributes is not None and attribute not in failed_attributes:
+            continue
         current = str(getattr(source, attribute, "") or "")
         if not current or not is_bilibili_cdn_host(_host_of_url(current)):
             continue
+        current_host = _host_of_url(current)
+        if force_mirror or is_overseas_bilibili_host(current_host):
+            native = _switch_bilibili_native_backup(source, attribute)
+            if native is not None:
+                candidate, replacement = native
+                if force_mirror:
+                    _HOST_HEALTH.report_failure(current_host)
+                setattr(source, attribute, replacement)
+                candidate["url"] = replacement
+                candidate["cdn_host"] = _host_of_url(replacement)
+                headers = candidate.get("http_headers")
+                if headers:
+                    setattr(source, _STREAM_HEADERS_ATTR[attribute], dict(headers))
+                if log_func is not None:
+                    action = "refused" if force_mirror else "checked"
+                    log_func(f"Bilibili CDN: {current_host} {action}; using Bilibili's "
+                             f"native backup {_host_of_url(replacement)} for the same stream")
+                switched.append(attribute)
+                continue
         headers = (getattr(source, _STREAM_HEADERS_ATTR[attribute], None)
                    or getattr(source, "http_headers", None) or {})
         replacement = prefer_mainland_bilibili_url(
             current, headers, log_func=log_func, probe_func=probe_func,
-            # 只对"刚失败且确实在海外池"的那条 URL 跳过探针：同源的另一条流可能
-            # 在国内边缘上好好的（实测 403 的是视频 in#0，音频 cosov 一直正常），
-            # 强行换它只会白探一次。
-            force_mirror=bool(force_mirror
-                              and is_overseas_bilibili_host(_host_of_url(current))))
+            force_mirror=bool(force_mirror))
         if not replacement or replacement == current:
             continue
         setattr(source, attribute, replacement)
@@ -5317,6 +5501,10 @@ def _stream_candidates(info: Mapping[str, Any], audio: bool) -> list[dict[str, A
             "filesize": fmt.get("filesize"),
             "filesize_approx": fmt.get("filesize_approx"),
             "clen": fmt.get("clen"),
+            "backup_urls": tuple(
+                str(url) for url in (fmt.get("_autocomper_bilibili_backup_urls") or ())
+                if isinstance(url, str) and url
+            ),
             "source_format": "requested_formats" if requested else "formats",
             "codec_unknown": has_audio == -1 or has_video == -1,
             "_requested": requested,
